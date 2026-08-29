@@ -541,7 +541,8 @@ llama_model_loader::llama_model_loader(
         bool no_alloc,
         bool load_mtp,
         const llama_model_kv_override * param_overrides_p,
-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p)
+        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
+        const char * const * param_ram_tensor_patterns_p)
         : metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
     int trace = 0;
     if (getenv("LLAMA_TRACE")) {
@@ -555,6 +556,12 @@ llama_model_loader::llama_model_loader(
     }
 
     tensor_buft_overrides = param_tensor_buft_overrides_p;
+
+    if (param_ram_tensor_patterns_p != nullptr) {
+        for (const char * const * p = param_ram_tensor_patterns_p; *p != nullptr; p++) {
+            ram_patterns.emplace_back(*p);
+        }
+    }
 
     this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || load_mode == LLAMA_LOAD_MODE_AUTO;
     this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
@@ -1073,8 +1080,9 @@ static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hpara
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
-    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
-        auto it = ctx_map.find(buft);
+    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft, bool force_ram) -> ggml_context * {
+        const buft_ctx_key key = {buft, force_ram};
+        auto it = ctx_map.find(key);
         if (it == ctx_map.end()) {
             // one ggml context per buffer type
             int max_n_tensors = n_tensors;
@@ -1096,14 +1104,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 throw std::runtime_error(format("failed to create ggml context"));
             }
 
-            ctx_map.emplace(buft, ctx);
+            ctx_map.emplace(key, ctx);
 
             return ctx;
         }
         return it->second.get();
     };
 
-    auto buft_for_tensor = [&](ggml_tensor * t_meta) -> ggml_backend_buffer_type_t {
+    auto buft_for_tensor = [&](ggml_tensor * t_meta, bool & force_ram) -> ggml_backend_buffer_type_t {
+        force_ram = false;
+
         if (!t_meta) {
             if (flags & TENSOR_NOT_REQUIRED) {
                 return nullptr;
@@ -1191,7 +1201,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                         if (use_mmap) {
                             static std::once_flag once;
                             std::call_once(once, [] {
-                                LLAMA_LOG_WARN("llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode none for better performance\n");
+                                LLAMA_LOG_WARN("llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode none or --ram-tensors for better performance\n");
                             });
                         }
                     } else {
@@ -1222,6 +1232,18 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 throw std::runtime_error("no CPU backend found");
             }
             buft = ggml_backend_dev_buffer_type(cpu_dev);
+        }
+
+        // check if the tensor should be copied to RAM instead of being used from the mmap
+        if (use_mmap && !ram_patterns.empty() && buft == ggml_backend_cpu_buffer_type()) {
+            const std::string tensor_name = tn.str();
+            for (const auto & pattern : ram_patterns) {
+                if (std::regex_search(tensor_name, pattern)) {
+                    LLAMA_LOG_DEBUG("tensor %s will be copied to RAM instead of being used from the mmap\n", tensor_name.c_str());
+                    force_ram = true;
+                    break;
+                }
+            }
         }
 
         if (buft != buft_list->front().second) {
@@ -1273,9 +1295,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
         ggml_set_name(&t_meta, tn.str().c_str());
 
-        ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
+        bool force_ram = false;
+        ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta, force_ram);
         GGML_ASSERT(buft != nullptr);
-        ggml_context * ctx = ctx_for_buft(buft);
+        ggml_context * ctx = ctx_for_buft(buft, force_ram);
         ggml_tensor * ret = ggml_dup_tensor(ctx, &t_meta);
         ggml_set_name(ret, tn.str().c_str());
         return ret;
@@ -1315,12 +1338,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     GGML_ASSERT(ggml_nbytes(&t_meta) == ggml_nbytes(cur));
 
-    ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
+    bool force_ram = false;
+    ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta, force_ram);
     if (buft == nullptr) {
         return nullptr;
     }
 
-    ggml_context * ctx = ctx_for_buft(buft);
+    ggml_context * ctx = ctx_for_buft(buft, force_ram);
 
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
     if (flags & TENSOR_DUPLICATED) {
@@ -1363,6 +1387,7 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
 }
 
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
+    this->prefetch = prefetch;
     if (use_mmap) {
         mappings.reserve(files.size());
         mmaps_used.reserve(files.size());
@@ -1458,6 +1483,15 @@ bool llama_model_loader::load_all_data(
         return true;
     }
     GGML_ASSERT(size_data != 0 && "call init_mappings() first");
+
+    // check if this context holds tensors that are copied to RAM instead of using the mmap
+    bool is_ram_ctx = false;
+    for (const auto & [key, ctx_ptr] : ctx_map) {
+        if (key.force_ram && ctx_ptr.get() == ctx) {
+            is_ram_ctx = true;
+            break;
+        }
+    }
 
     std::vector<no_init<uint8_t>> read_buf;
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
@@ -1602,6 +1636,10 @@ bool llama_model_loader::load_all_data(
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+                if (is_ram_ctx) {
+                    // the copied data is not needed in the page cache anymore
+                    mapping->discard_fragment(weight->offs, weight->offs + n_size);
+                }
             }
         } else {
             const auto & file = files.at(weight->idx);
@@ -1716,6 +1754,16 @@ bool llama_model_loader::load_all_data(
                 mapping->unmap_fragment(0, mmap_used.first);
                 if (mmap_used.second != 0) {
                     mapping->unmap_fragment(mmap_used.second, mapping->size());
+                }
+            }
+            if (!prefetch || !ram_patterns.empty()) {
+                // embedding tables are read with random row gathers at inference time - readahead only wastes I/O on them
+                for (const auto & it : weights_map) {
+                    const char * name = it.first.c_str();
+                    if (strcmp(name, "token_embd.weight") == 0 || strcmp(name, "per_layer_token_embd.weight") == 0) {
+                        const llama_tensor_weight & w = it.second;
+                        mappings.at(w.idx)->set_random_access(w.offs, w.offs + ggml_nbytes(w.tensor));
+                    }
                 }
             }
         }

@@ -1708,9 +1708,17 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
         mparams.tensor_buft_overrides = params.tensor_buft_overrides.data();
     }
 
+    if (params.ram_tensor_patterns.empty()) {
+        mparams.ram_tensor_patterns = NULL;
+    } else {
+        GGML_ASSERT(params.ram_tensor_patterns.back() == nullptr && "RAM tensor patterns not terminated with nullptr");
+        mparams.ram_tensor_patterns = params.ram_tensor_patterns.data();
+    }
+
     mparams.progress_callback           = params.load_progress_callback;
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
+    mparams.no_prefetch                 = params.no_prefetch;
     mparams.load_mtp                    = std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
     return mparams;

@@ -55,6 +55,12 @@ struct llama_mmap {
 
     void unmap_fragment(size_t first, size_t last);
 
+    // drop the page cache for pages fully inside [first, last), keeping the mapping intact
+    void discard_fragment(size_t first, size_t last);
+
+    // disable readahead on page faults in [first, last) - for random access patterns (e.g. embedding tables)
+    void set_random_access(size_t first, size_t last);
+
     static const bool SUPPORTED;
 
 private:

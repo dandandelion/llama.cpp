@@ -952,6 +952,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         params.speculative.draft.tensor_buft_overrides.push_back({nullptr, nullptr});
     }
 
+    if (!params.ram_tensor_patterns.empty() && params.ram_tensor_patterns.back() != nullptr) {
+        params.ram_tensor_patterns.push_back(nullptr);
+    }
+
     if (!params.chat_template.empty() && !common_chat_verify_template(params.chat_template, params.use_jinja)) {
         throw std::runtime_error(string_format(
             "error: the supplied chat template is not supported: %s%s\n",
@@ -2729,6 +2733,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_LOAD_MODE"));
     add_opt(common_arg(
+        {"--no-prefetch"},
+        "do not prefetch the model file into the page cache when mmap is used; reduces memory pressure at load when the model does not fit in RAM",
+        [](common_params & params) {
+            params.no_prefetch = true;
+        }
+    ).set_env("LLAMA_ARG_NO_PREFETCH"));
+    add_opt(common_arg(
         {"--tensor-read-lazy"}, "MODE",
         "on-demand reading of certain tensors, for example per-layer embeddings (default: auto)\n"
         "- on: read the rows of such tensors from disk on demand instead of keeping them resident (requires mmap)\n"
@@ -2778,6 +2789,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             parse_tensor_buffer_overrides(value, params.tensor_buft_overrides);
         }
     ).set_env("LLAMA_ARG_OVERRIDE_TENSOR"));
+    add_opt(common_arg(
+        {"--ram-tensors"}, "<tensor name pattern,...>",
+        "copy tensors matching the patterns to RAM instead of using them directly from the memory map; only affects tensors that are stored in a CPU buffer (e.g. via -ot or --n-cpu-moe) when mmap is used",
+        [](common_params & params, const std::string & value) {
+            // keep strings alive and avoid leaking memory by storing them in a static list
+            static std::list<std::string> ram_patterns;
+            for (const auto & pattern : string_split<std::string>(value, ',')) {
+                ram_patterns.push_back(pattern);
+                params.ram_tensor_patterns.push_back(ram_patterns.back().c_str());
+            }
+        }
+    ).set_env("LLAMA_ARG_RAM_TENSORS"));
     add_opt(common_arg(
         {"-cmoe", "--cpu-moe"},
         "keep all Mixture of Experts (MoE) weights in the CPU",

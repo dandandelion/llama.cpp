@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstring>
 #include <map>
+#include <regex>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -79,6 +80,7 @@ struct llama_model_loader {
 
     bool use_mmap = false;
     bool use_direct_io = false;
+    bool prefetch = true;
     bool check_tensors;
     bool no_alloc;
     bool load_mtp;
@@ -98,6 +100,9 @@ struct llama_model_loader {
     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
     const llama_model_tensor_buft_override * tensor_buft_overrides;
+
+    // tensors matching these patterns are copied to RAM instead of being used from the mmap
+    std::vector<std::regex> ram_patterns;
 
     gguf_context_ptr metadata_ptr;
     struct gguf_context * metadata; // either metadata_ptr.get() or externally set
@@ -119,7 +124,23 @@ struct llama_model_loader {
         }
     };
 
-    std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
+    // ctx_map key - tensors with force_ram = true are placed in a separate context so that
+    // load_tensors() copies them to RAM instead of using the mmap directly
+    struct buft_ctx_key {
+        ggml_backend_buffer_type_t buft;
+        bool force_ram = false;
+    };
+
+    struct buft_ctx_key_comparator {
+        bool operator()(const buft_ctx_key & lhs, const buft_ctx_key & rhs) const {
+            if (lhs.force_ram != rhs.force_ram) {
+                return lhs.force_ram < rhs.force_ram;
+            }
+            return ggml_backend_buft_comparator()(lhs.buft, rhs.buft);
+        }
+    };
+
+    std::map<buft_ctx_key, ggml_context_ptr, buft_ctx_key_comparator> ctx_map;
 
     // track tensors that had to be moved for debugging:
     size_t n_tensors_moved = 0;
@@ -140,7 +161,8 @@ struct llama_model_loader {
         bool no_alloc,
         bool load_mtp,
         const llama_model_kv_override * param_overrides_p,
-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p);
+        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
+        const char * const * param_ram_tensor_patterns_p);
 
     template<typename T>
     typename std::enable_if<std::is_integral<T>::value, bool>::type

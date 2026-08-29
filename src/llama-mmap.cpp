@@ -562,6 +562,31 @@ struct llama_mmap::impl {
         mapped_fragments = std::move(new_mapped_fragments);
     }
 
+    void discard_fragment(size_t first, size_t last) {
+        // only drop pages fully inside the range - boundary pages can be shared with other tensors
+        const size_t page_size = (size_t) sysconf(_SC_PAGESIZE);
+        first = (first + page_size - 1) & ~(page_size - 1);
+        last  = last & ~(page_size - 1);
+        if (last <= first) {
+            return;
+        }
+        if (madvise((uint8_t *) addr + first, last - first, MADV_DONTNEED)) {
+            LLAMA_LOG_WARN("warning: madvise(.., MADV_DONTNEED) failed: %s\n", strerror(errno));
+        }
+    }
+
+    void set_random_access(size_t first, size_t last) {
+        const size_t page_size = (size_t) sysconf(_SC_PAGESIZE);
+        first &= ~(page_size - 1);
+        last   = (last + page_size - 1) & ~(page_size - 1);
+        if (last <= first || last > size) {
+            return;
+        }
+        if (madvise((uint8_t *) addr + first, last - first, MADV_RANDOM)) {
+            LLAMA_LOG_WARN("warning: madvise(.., MADV_RANDOM) failed: %s\n", strerror(errno));
+        }
+    }
+
     ~impl() {
         for (const auto & frag : mapped_fragments) {
             if (munmap((char *) addr + frag.first, frag.second - frag.first)) {
@@ -626,6 +651,16 @@ struct llama_mmap::impl {
         GGML_UNUSED(last);
     }
 
+    void discard_fragment(size_t first, size_t last) {
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+    }
+
+    void set_random_access(size_t first, size_t last) {
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+    }
+
     ~impl() {
         if (hMapping) {
             if (addr) {
@@ -656,6 +691,20 @@ struct llama_mmap::impl {
 
         throw std::runtime_error("mmap not supported");
     }
+
+    void discard_fragment(size_t first, size_t last) {
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+
+        throw std::runtime_error("mmap not supported");
+    }
+
+    void set_random_access(size_t first, size_t last) {
+        GGML_UNUSED(first);
+        GGML_UNUSED(last);
+
+        throw std::runtime_error("mmap not supported");
+    }
 #endif
 
     void * addr;
@@ -670,6 +719,10 @@ size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+
+void llama_mmap::discard_fragment(size_t first, size_t last) { pimpl->discard_fragment(first, last); }
+
+void llama_mmap::set_random_access(size_t first, size_t last) { pimpl->set_random_access(first, last); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;
